@@ -7380,6 +7380,14 @@ func (t *translator) tsqlAddConstraint(idx int, srcSchema string, cons ast.Table
 			OnDelete: c.OnDelete, OnUpdate: c.OnUpdate,
 			NotValid: c.State.NoValidate,
 		})
+		if c.State.NoValidate {
+			t.res.Explanations = append(t.res.Explanations, Explanation{
+				Object: "table." + obj + ".constraint." + name, Source: "WITH NOCHECK … FOREIGN KEY (not trusted)",
+				Target: "FOREIGN KEY … NOT VALID (not validated)",
+				Reason: "SQL Server does not guarantee the existing rows of an untrusted foreign key: PostgreSQL adds it NOT VALID, enforced for new and updated rows only, and does not VALIDATE it (the copied rows may violate it). Clean the orphans and run ALTER TABLE … VALIDATE CONSTRAINT to make it trusted.",
+				Level:  "info",
+			})
+		}
 		if c.NotForReplication {
 			t.res.Explanations = append(t.res.Explanations, Explanation{
 				Object: "table." + obj + ".constraint." + name, Source: "FOREIGN KEY … NOT FOR REPLICATION",

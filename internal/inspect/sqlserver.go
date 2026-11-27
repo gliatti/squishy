@@ -399,6 +399,9 @@ type ssFK struct {
 	// 0 NO ACTION, 1 CASCADE, 2 SET NULL, 3 SET DEFAULT.
 	OnDelete int
 	OnUpdate int
+	// NotTrusted is sys.foreign_keys.is_not_trusted: the constraint was
+	// added or re-enabled WITH NOCHECK, so existing rows may violate it.
+	NotTrusted bool
 }
 
 type ssCheck struct {
@@ -657,7 +660,7 @@ func ssLoadCatalog(ctx context.Context, db *sql.DB, database string, log zerolog
 			SELECT fk.parent_object_id, fk.object_id, fk.name,
 			       SCHEMA_NAME(rt.schema_id), rt.name,
 			       fk.delete_referential_action, fk.update_referential_action,
-			       pc.name, rc.name
+			       pc.name, rc.name, fk.is_not_trusted
 			  FROM sys.foreign_keys fk
 			  JOIN sys.objects rt ON rt.object_id = fk.referenced_object_id
 			  JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
@@ -667,7 +670,7 @@ func ssLoadCatalog(ctx context.Context, db *sql.DB, database string, log zerolog
 			 ORDER BY fk.parent_object_id, fk.name, fkc.constraint_column_id`, func(rows *sql.Rows) error {
 			var r fkRow
 			if err := rows.Scan(&r.obj, &r.fkID, &r.fk.Name, &r.fk.RefSchema, &r.fk.RefTable,
-				&r.fk.OnDelete, &r.fk.OnUpdate, &r.col, &r.ref); err != nil {
+				&r.fk.OnDelete, &r.fk.OnUpdate, &r.col, &r.ref, &r.fk.NotTrusted); err != nil {
 				return err
 			}
 			fks = append(fks, r)
@@ -1229,7 +1232,9 @@ func ssTableBody(t *ssTable) string {
 		elems = append(elems, ssKeyDef(k))
 	}
 	for _, f := range t.FKs {
-		elems = append(elems, ssFKDef(f))
+		if !f.NotTrusted {
+			elems = append(elems, ssFKDef(f))
+		}
 	}
 	for _, c := range t.Checks {
 		elems = append(elems, "CONSTRAINT "+ssQuoteIdent(c.Name)+" CHECK ("+c.Def+")")
@@ -1253,6 +1258,15 @@ func ssTableDDL(t *ssTable) string {
 			ssQuoteName(t.HistorySchema, t.HistoryName) + "))")
 	}
 	b.WriteString(";\n")
+
+	// An untrusted FK (WITH NOCHECK) does not hold for the existing rows:
+	// written the way SQL Server would recreate it, so the translator
+	// keeps it NOT VALID instead of validating the copied rows.
+	for _, f := range t.FKs {
+		if f.NotTrusted {
+			b.WriteString("ALTER TABLE " + qn + " WITH NOCHECK ADD " + ssFKDef(f) + ";\n")
+		}
+	}
 
 	for _, ix := range t.Indexes {
 		b.WriteString(ssIndexDDL(qn, ix))
