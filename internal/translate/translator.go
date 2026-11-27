@@ -6580,7 +6580,33 @@ func rewriteOracleCompositeConstructors(body string, types map[string]UserTypeRe
 // every name the plan, the copy and the worker use is then the one PG
 // stored. Two names that only differ past that point collide; the
 // translator reports it (name.fold_collision).
-func normalizeTSQLIdent(s string) string { return clipUTF8(strings.ToLower(s), pgMaxIdentLen) }
+//
+// A name that is a PostgreSQL system column (xmin, ctid, …) gets a
+// trailing `_` (tsqlAvoidSystemName): every column, reference and copy
+// target goes through this one fold, so they all agree on the new name.
+func normalizeTSQLIdent(s string) string {
+	return tsqlAvoidSystemName(clipUTF8(strings.ToLower(s), pgMaxIdentLen))
+}
+
+// pgSystemColumns are the PostgreSQL system column names: a user column
+// cannot have one ("column name … conflicts with a system column name"),
+// and in a query the bare name reads the system column of the table.
+var pgSystemColumns = map[string]bool{
+	"tableoid": true, "xmin": true, "cmin": true, "xmax": true, "cmax": true, "ctid": true,
+}
+
+// tsqlAvoidSystemName appends `_` to a folded name that is a PostgreSQL
+// system column name. T-SQL has no such names, so a source `Xmin` is
+// always a user object: the rename applies to every kind of identifier
+// alike (a column, its references in views and routines, an alias, a
+// variable), which keeps them consistent. Must stay identical to the
+// copier's (dataxfer.FoldSQLServerIdent).
+func tsqlAvoidSystemName(folded string) string {
+	if pgSystemColumns[folded] {
+		return folded + "_"
+	}
+	return folded
+}
 
 // tsqlParamName is the PG name of a T-SQL parameter or local variable:
 // `@CustomerID` → `customerid`.
@@ -7071,6 +7097,9 @@ func (t *translator) tsqlColumnShape(idx int, tbl *PGTable, c *ast.ColumnDef) PG
 	st := t.tsql
 	pgName := normalizeTSQLIdent(c.Name)
 	obj := tbl.Schema + "." + tbl.Name + "." + pgName
+	if folded := clipUTF8(strings.ToLower(c.Name), pgMaxIdentLen); pgSystemColumns[folded] {
+		t.tsqlSystemColumnRenamed("table."+obj, tbl.SourceSchema+"."+tbl.SourceName+"."+c.Name+" → "+pgName)
+	}
 	col := PGColumn{Name: pgName, NotNull: c.NotNull}
 	if c.Type != nil {
 		tr := MapType(t.opt.SourceKind, c.Type, pgName, t.caps())
@@ -9468,6 +9497,35 @@ func (t *translator) tsqlDropFoldedColumnDups(idx int, s *ast.CreateTable, schem
 	cp := *s
 	cp.Columns = keep
 	return &cp
+}
+
+// tsqlSystemColumnTitle is the title of the blocking prerequisite
+// listing the columns renamed off a PostgreSQL system column name.
+const tsqlSystemColumnTitle = "Review SQL Server columns renamed off a PostgreSQL system column name"
+
+// tsqlSystemColumnRenamed reports a column renamed by tsqlAvoidSystemName
+// (rename is "schema.table.Source → new"): one blocking prerequisite lists
+// them all. The migrated views, routines, indexes and constraints use the
+// new name; SQL written outside the database (the application) does not,
+// and its bare `xmin` would now read the system column without an error.
+func (t *translator) tsqlSystemColumnRenamed(object, rename string) {
+	msg := "column " + rename + ": its name is a PostgreSQL system column, which a table column cannot be named"
+	t.warnSev(object, tsqlWarnSystemColumn, msg, SeverityBlocking)
+	for i := range t.res.Prerequisites {
+		if p := &t.res.Prerequisites[i]; p.Title == tsqlSystemColumnTitle {
+			p.Object += ", " + object
+			p.Description += "\n  • " + rename
+			return
+		}
+	}
+	t.res.Prerequisites = append(t.res.Prerequisites, Prerequisite{
+		Severity:    SeverityBlocking,
+		Category:    CatManualReview,
+		Object:      object,
+		Title:       tsqlSystemColumnTitle,
+		Description: "PostgreSQL reserves the column names tableoid, xmin, cmin, xmax, cmax and ctid; these source columns get a trailing _ (the migrated DDL, copy, indexes, constraints, views and routines use the new name):\n\n  • " + rename,
+		Remediation: "SQL outside the database that still names a column the old way reads the PostgreSQL system column instead, without an error: rename the column in the application queries (or on the source, then re-plan), then acknowledge this prerequisite.",
+	})
 }
 
 // tsqlFoldCollisionTitle is the title of the blocking prerequisite

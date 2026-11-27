@@ -81,6 +81,10 @@ func reportTSQLRewrite(ctx *ExprCtx, res tsqlRewriteResult, labelKind string) {
 	}
 }
 
+// tsqlWarnSystemColumn: a source column named like a PostgreSQL system
+// column, renamed with a trailing _ (tsqlAvoidSystemName).
+const tsqlWarnSystemColumn = "name.system_column"
+
 // tsqlWarnFoldCollision: two source objects (tables, columns of one
 // table) whose names fold to the same PG name — they differ by case in a
 // case-sensitive database, or only past the 63 bytes PG keeps.
