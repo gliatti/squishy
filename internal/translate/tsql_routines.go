@@ -549,7 +549,7 @@ func tsqlIndexCols(cols []ast.IndexedCol) string {
 // column type for a DEFAULT ("" for a CHECK).
 func (b *tsqlBody) ddlExpr(e ast.Expr, pgType string) string {
 	if b.ctx.Run != nil && b.ctx.Run.t != nil {
-		return b.ctx.Run.t.tsqlDefault(e, pgType == "boolean", b.ectx)
+		return b.ctx.Run.t.tsqlDefault(e, pgType == "boolean", false, b.ectx)
 	}
 	out, _ := rewriteTSQLExpr(e, b.ectx)
 	return pgast.WriteExpr(boolifyTSQL(out, pgType))

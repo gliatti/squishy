@@ -6599,6 +6599,9 @@ type tsqlState struct {
 	// colClass maps a Plan.Tables index to its PG column → value class
 	// (computed-column proofs).
 	colClass map[int]map[string]tsqlClass
+	// dayCountCols maps a Plan.Tables index to its datetime /
+	// smalldatetime PG columns, whose integer DEFAULT is a day count.
+	dayCountCols map[int]map[string]bool
 	// explicitCopy marks the tables whose copy needs an explicit column
 	// list (rowversion / spatial columns, which the copier's catalog
 	// default leaves out).
@@ -6701,6 +6704,7 @@ func (t *translator) translateTSQLScript(stmts []ast.Stmt) {
 		tables:          map[string]int{},
 		srcCols:         map[int]map[string]string{},
 		colClass:        map[int]map[string]tsqlClass{},
+		dayCountCols:    map[int]map[string]bool{},
 		explicitCopy:    map[int]bool{},
 		aliasTypes:      map[string]*ast.CreateType{},
 		domainBase:      map[string]string{},
@@ -6977,6 +6981,7 @@ func (t *translator) translateTSQLTable(s *ast.CreateTable) {
 	tbl := PGTable{Schema: schema, Name: name, SourceSchema: srcSchema, SourceName: s.Name}
 	srcCols := map[string]string{}
 	classes := map[string]tsqlClass{}
+	dayCount := map[string]bool{}
 
 	// Pass 1: column shapes (types, nullability, identity).
 	s = t.tsqlDropFoldedColumnDups(idx, s, schema, name, srcSchema)
@@ -6985,6 +6990,7 @@ func (t *translator) translateTSQLTable(s *ast.CreateTable) {
 		srcCols[col.Name] = c.Name
 		if c.Type != nil {
 			classes[col.Name] = t.tsqlClassOf(c.Type)
+			dayCount[col.Name] = t.tsqlDayCountType(c.Type)
 		}
 		tbl.Columns = append(tbl.Columns, col)
 	}
@@ -7013,6 +7019,7 @@ func (t *translator) translateTSQLTable(s *ast.CreateTable) {
 		classes[tbl.Columns[i].Name] = class
 	}
 	st.colClass[idx] = classes
+	st.dayCountCols[idx] = dayCount
 
 	// Pass 2: expressions (DEFAULT, computed), which may reference any
 	// column.
@@ -7020,7 +7027,7 @@ func (t *translator) translateTSQLTable(s *ast.CreateTable) {
 	for i, c := range s.Columns {
 		col := &tbl.Columns[i]
 		if c.HasDefault && c.Default != nil {
-			col.Default = t.tsqlDefault(c.Default, classes[col.Name] == tsqlClassBool, ctx)
+			col.Default = t.tsqlDefault(c.Default, classes[col.Name] == tsqlClassBool, dayCount[col.Name], ctx)
 			if c.DefaultName != "" {
 				t.res.Explanations = append(t.res.Explanations, Explanation{
 					Object: "table." + schema + "." + name + "." + col.Name,
@@ -7278,7 +7285,8 @@ func (t *translator) translateTSQLAlterTable(s *ast.AlterTable) {
 				continue
 			}
 			ctx := &ExprCtx{Run: t.tsql.run, Object: "table." + tbl.Schema + "." + tbl.Name, DefaultSchema: srcSchema, Columns: pgColumnTypes(tbl)}
-			tbl.Columns[ci].Default = t.tsqlDefault(act.Default, t.tsql.colClass[idx][tbl.Columns[ci].Name] == tsqlClassBool, ctx)
+			cn := tbl.Columns[ci].Name
+			tbl.Columns[ci].Default = t.tsqlDefault(act.Default, t.tsql.colClass[idx][cn] == tsqlClassBool, t.tsql.dayCountCols[idx][cn], ctx)
 		case "ADD_COLUMN":
 			if act.Column == nil || act.Column.Generated != nil {
 				continue
@@ -7287,11 +7295,12 @@ func (t *translator) translateTSQLAlterTable(s *ast.AlterTable) {
 			col := t.tsqlColumnShape(idx, tbl, act.Column)
 			if act.Column.HasDefault && act.Column.Default != nil {
 				ctx := &ExprCtx{Run: t.tsql.run, Object: "table." + tbl.Schema + "." + tbl.Name, DefaultSchema: srcSchema, Columns: pgColumnTypes(tbl)}
-				col.Default = t.tsqlDefault(act.Column.Default, t.tsqlClassOf(act.Column.Type) == tsqlClassBool, ctx)
+				col.Default = t.tsqlDefault(act.Column.Default, t.tsqlClassOf(act.Column.Type) == tsqlClassBool, t.tsqlDayCountType(act.Column.Type), ctx)
 			}
 			tbl.Columns = append(tbl.Columns, col)
 			t.tsql.srcCols[idx][col.Name] = act.Column.Name
 			t.tsql.colClass[idx][col.Name] = t.tsqlClassOf(act.Column.Type)
+			t.tsql.dayCountCols[idx][col.Name] = t.tsqlDayCountType(act.Column.Type)
 		}
 	}
 }
@@ -7614,9 +7623,17 @@ func tsqlStripParens(e ast.Expr) ast.Expr {
 }
 
 // tsqlDefault renders a column (or parameter) DEFAULT; boolean is set for
-// a bit column / parameter (boolean on PG, directly or through a domain).
-func (t *translator) tsqlDefault(e ast.Expr, boolean bool, ctx *ExprCtx) string {
+// a bit column / parameter (boolean on PG, directly or through a domain),
+// dayCount for a datetime / smalldatetime one (tsqlDayCountType).
+func (t *translator) tsqlDefault(e ast.Expr, boolean, dayCount bool, ctx *ExprCtx) string {
 	e = tsqlStripParens(t.tsqlDDLExpr(tsqlStripParens(e), ctx))
+	if dayCount && tsqlIntegerConst(e) {
+		// SQL Server converts an integer to datetime / smalldatetime as
+		// a number of days from 1900-01-01 (DEFAULT 0 is 1900-01-01
+		// 00:00); PG has no integer → timestamp conversion and refuses
+		// the DEFAULT. Same day, written as a date sum.
+		return pgast.WriteExpr(tsqlDayCountDate(e))
+	}
 	if boolean {
 		// bit DEFAULT (0) / (1): PG has no implicit integer → boolean
 		// conversion in a DEFAULT.
@@ -7630,6 +7647,56 @@ func (t *translator) tsqlDefault(e ast.Expr, boolean bool, ctx *ExprCtx) string 
 		}
 	}
 	return pgast.WriteExpr(e)
+}
+
+// tsqlDayCountType reports whether dt is datetime or smalldatetime
+// (directly or through an alias type): the only T-SQL types an integer
+// converts to implicitly, as a day count from 1900-01-01 (datetime2, date
+// and datetimeoffset refuse the conversion).
+func (t *translator) tsqlDayCountType(dt ast.DataType) bool {
+	switch x := dt.(type) {
+	case *ast.TSQLType:
+		return x.Name == "DATETIME" || x.Name == "SMALLDATETIME"
+	case *ast.UserDefinedType:
+		if t.tsql != nil {
+			if alias := t.tsql.aliasTypes[tsqlUserTypeKey(x.Schema, x.Name)]; alias != nil && alias.BaseType != nil {
+				return t.tsqlDayCountType(alias.BaseType)
+			}
+		}
+	}
+	return false
+}
+
+// tsqlIntegerConst reports whether e is an integer constant: integer
+// literals combined by unary - / +, binary + - * and parentheses (the
+// shape SQL Server stores a numeric DEFAULT in, `((0))`,
+// `(((2000)-(1))-(1))`). Its value is the same on PG.
+func tsqlIntegerConst(e ast.Expr) bool {
+	switch x := e.(type) {
+	case *ast.Literal:
+		return x.Kind == "number" && tsqlIsIntegerToken(x.Text)
+	case *ast.ParenExpr:
+		return tsqlIntegerConst(x.Inner)
+	case *ast.UnaryExpr:
+		return (x.Op == "-" || x.Op == "+") && tsqlIntegerConst(x.Rhs)
+	case *ast.BinaryExpr:
+		return (x.Op == "+" || x.Op == "-" || x.Op == "*") && tsqlIntegerConst(x.Lhs) && tsqlIntegerConst(x.Rhs)
+	}
+	return false
+}
+
+// tsqlDayCountDate is the PG timestamp n days after 1900-01-01, for the
+// integer constant n: CAST(CAST('1900-01-01' AS date) + (n) AS timestamp)
+// (date + integer adds days).
+func tsqlDayCountDate(n ast.Expr) ast.Expr {
+	return &ast.CastExpr{
+		Expr: &ast.BinaryExpr{
+			Op:  "+",
+			Lhs: &ast.CastExpr{Expr: &ast.Literal{Kind: "string", Text: "1900-01-01"}, Type: &ast.PGType{Name: "date"}},
+			Rhs: &ast.ParenExpr{Inner: n},
+		},
+		Type: &ast.PGType{Name: "timestamp"},
+	}
 }
 
 // tsqlComputedColumn translates the computed column tbl.Columns[i]
@@ -8362,7 +8429,7 @@ func (t *translator) tsqlRoutineParams(params []ast.Param, procedure bool, ctx *
 		}
 		rp := RoutineParam{SourceName: p.Name, Name: name, Type: typ, Mode: mode, Param: p}
 		if p.Default != nil {
-			rp.Default = t.tsqlDefault(p.Default, t.tsqlClassOf(p.Type) == tsqlClassBool, ctx)
+			rp.Default = t.tsqlDefault(p.Default, t.tsqlClassOf(p.Type) == tsqlClassBool, t.tsqlDayCountType(p.Type), ctx)
 		}
 		out = append(out, rp)
 	}
