@@ -6628,6 +6628,9 @@ type tsqlState struct {
 	// dayCountCols maps a Plan.Tables index to its datetime /
 	// smalldatetime PG columns, whose integer DEFAULT is a day count.
 	dayCountCols map[int]map[string]bool
+	// lobCols maps a Plan.Tables index to its (max) / text / xml PG
+	// columns, which an index INCLUDE list cannot carry on PG.
+	lobCols map[int]map[string]bool
 	// explicitCopy marks the tables whose copy needs an explicit column
 	// list (rowversion / spatial columns, which the copier's catalog
 	// default leaves out).
@@ -6731,6 +6734,7 @@ func (t *translator) translateTSQLScript(stmts []ast.Stmt) {
 		srcCols:         map[int]map[string]string{},
 		colClass:        map[int]map[string]tsqlClass{},
 		dayCountCols:    map[int]map[string]bool{},
+		lobCols:         map[int]map[string]bool{},
 		explicitCopy:    map[int]bool{},
 		aliasTypes:      map[string]*ast.CreateType{},
 		domainBase:      map[string]string{},
@@ -7008,6 +7012,7 @@ func (t *translator) translateTSQLTable(s *ast.CreateTable) {
 	srcCols := map[string]string{}
 	classes := map[string]tsqlClass{}
 	dayCount := map[string]bool{}
+	lob := map[string]bool{}
 
 	// Pass 1: column shapes (types, nullability, identity).
 	s = t.tsqlDropFoldedColumnDups(idx, s, schema, name, srcSchema)
@@ -7017,6 +7022,7 @@ func (t *translator) translateTSQLTable(s *ast.CreateTable) {
 		if c.Type != nil {
 			classes[col.Name] = t.tsqlClassOf(c.Type)
 			dayCount[col.Name] = t.tsqlDayCountType(c.Type)
+			lob[col.Name] = t.tsqlLOBType(c.Type)
 		}
 		tbl.Columns = append(tbl.Columns, col)
 	}
@@ -7046,6 +7052,7 @@ func (t *translator) translateTSQLTable(s *ast.CreateTable) {
 	}
 	st.colClass[idx] = classes
 	st.dayCountCols[idx] = dayCount
+	st.lobCols[idx] = lob
 
 	// Pass 2: expressions (DEFAULT, computed), which may reference any
 	// column.
@@ -7330,6 +7337,7 @@ func (t *translator) translateTSQLAlterTable(s *ast.AlterTable) {
 			t.tsql.srcCols[idx][col.Name] = act.Column.Name
 			t.tsql.colClass[idx][col.Name] = t.tsqlClassOf(act.Column.Type)
 			t.tsql.dayCountCols[idx][col.Name] = t.tsqlDayCountType(act.Column.Type)
+			t.tsql.lobCols[idx][col.Name] = t.tsqlLOBType(act.Column.Type)
 		}
 	}
 }
@@ -7463,10 +7471,20 @@ func (t *translator) tsqlAddIndex(idx int, srcName string, unique bool, keys []a
 	if hasDir {
 		pgIdx.ColumnDirs = dirs
 	}
-	for _, c := range include {
-		pgIdx.Include = append(pgIdx.Include, normalizeTSQLIdent(c))
-	}
 	obj := tbl.Schema + "." + tbl.Name + "." + name
+	for _, c := range include {
+		pc := normalizeTSQLIdent(c)
+		if t.tsql.lobCols[idx][pc] {
+			// SQL Server keeps a (max) INCLUDE column off-row; PG
+			// stores INCLUDE columns in the index entry, which holds
+			// at most 2704 bytes: one long value fails CREATE INDEX.
+			// The index keeps its keys and filter, without that column.
+			t.warnSev("index."+obj, tsqlWarnIncludeLOB,
+				"INCLUDE column "+pc+" of index "+obj+" dropped: a (max) / text / xml column does not fit in a PostgreSQL index entry (2704 bytes); the index no longer covers it", SeverityInfo)
+			continue
+		}
+		pgIdx.Include = append(pgIdx.Include, pc)
+	}
 	if where != nil {
 		ctx := &ExprCtx{Run: t.tsql.run, Object: "index." + obj, DefaultSchema: srcSchema, Columns: pgColumnTypes(tbl)}
 		pgIdx.Where = pgast.WriteExpr(tsqlStripParens(t.tsqlDDLExpr(tsqlStripParens(where), ctx)))
@@ -7690,6 +7708,29 @@ func (t *translator) tsqlDayCountType(dt ast.DataType) bool {
 		if t.tsql != nil {
 			if alias := t.tsql.aliasTypes[tsqlUserTypeKey(x.Schema, x.Name)]; alias != nil && alias.BaseType != nil {
 				return t.tsqlDayCountType(alias.BaseType)
+			}
+		}
+	}
+	return false
+}
+
+// tsqlLOBType reports whether dt is a large-object type: varchar /
+// nvarchar / varbinary (max), text, ntext, image or xml (directly or
+// through an alias type).
+func (t *translator) tsqlLOBType(dt ast.DataType) bool {
+	switch x := dt.(type) {
+	case *ast.CharType:
+		return x.Max
+	case *ast.BinaryType:
+		return x.Max
+	case *ast.TextType:
+		return true
+	case *ast.TSQLType:
+		return x.Name == "NTEXT" || x.Name == "IMAGE" || x.Name == "XML"
+	case *ast.UserDefinedType:
+		if t.tsql != nil {
+			if alias := t.tsql.aliasTypes[tsqlUserTypeKey(x.Schema, x.Name)]; alias != nil && alias.BaseType != nil {
+				return t.tsqlLOBType(alias.BaseType)
 			}
 		}
 	}

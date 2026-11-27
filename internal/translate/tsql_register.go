@@ -81,6 +81,9 @@ func reportTSQLRewrite(ctx *ExprCtx, res tsqlRewriteResult, labelKind string) {
 	}
 }
 
+// tsqlWarnIncludeLOB: a (max) column dropped from an index INCLUDE list.
+const tsqlWarnIncludeLOB = "index.include_lob"
+
 // tsqlWarnSystemColumn: a source column named like a PostgreSQL system
 // column, renamed with a trailing _ (tsqlAvoidSystemName).
 const tsqlWarnSystemColumn = "name.system_column"
