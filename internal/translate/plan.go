@@ -19,6 +19,29 @@ type SchemaPlan struct {
 	PreActions       []string       `json:"pre_actions"`  // executed before CREATE TABLE (e.g. CREATE SEQUENCE)
 	PostActions      []string       `json:"post_actions"` // executed after COPY (triggers, identity resets, …)
 	TargetExtensions []string       `json:"target_extensions"` // extensions detected on target at plan time
+
+	// DeferredChecks are the table CHECKs that call a user function of
+	// the source (SQL Server): the function is created by its own
+	// create_routine step, after the tables, so the CHECK cannot sit in
+	// CREATE TABLE and is added by ALTER TABLE … ADD CONSTRAINT once the
+	// functions it calls exist.
+	DeferredChecks []PGDeferredCheck `json:"deferred_checks,omitempty"`
+}
+
+// PGDeferredCheck is a table CHECK added after the routines it calls
+// (SchemaPlan.DeferredChecks).
+type PGDeferredCheck struct {
+	Schema string `json:"schema"`
+	Table  string `json:"table"`
+	Name   string `json:"name,omitempty"` // "" when the source left it unnamed
+	Expr   string `json:"expr"`
+	// NotValid keeps a source CHECK that was not validated on the
+	// existing rows (NOCHECK) from checking the copied ones.
+	NotValid bool `json:"not_valid,omitempty"`
+	// Functions are the PG "schema.name" of the user functions the
+	// expression calls; the planner makes the step wait for theirs.
+	Functions []string `json:"functions"`
+	DDL       string   `json:"ddl"` // the ALTER TABLE, set by buildDDL
 }
 
 type PGTable struct {

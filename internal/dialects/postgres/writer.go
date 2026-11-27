@@ -55,6 +55,16 @@ func writeStmt(b *strings.Builder, s Stmt) {
 		writeCreateIndex(b, x)
 	case *AlterTableAddFK:
 		writeAddFK(b, x)
+	case *AlterTableAddCheck:
+		fmt.Fprintf(b, "ALTER TABLE %s.%s ADD ", qIdent(x.Schema), qIdent(x.Table))
+		if x.Name != "" {
+			fmt.Fprintf(b, "CONSTRAINT %s ", qIdent(x.Name))
+		}
+		fmt.Fprintf(b, "CHECK (%s)", x.Expr)
+		if x.NotValid {
+			b.WriteString(" NOT VALID")
+		}
+		b.WriteString(";\n")
 	case *AlterTableValidateFK:
 		fmt.Fprintf(b, "ALTER TABLE %s.%s VALIDATE CONSTRAINT %s;\n",
 			qIdent(x.Schema), qIdent(x.Table), qIdent(x.Name))

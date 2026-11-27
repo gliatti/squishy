@@ -68,6 +68,7 @@ const copySourceVariantSystemTimeHistory = "system_time_history"
 //  4. create_index:<table> per table (depends on copy_table of the same table)
 //  5. create_fk (depends on all create_index steps)
 //  6. create_routine for each view/trigger/procedure/function (post-FK, once the schema is stable)
+//     then create_ddl:check:<table> per CHECK calling a user function (after that function)
 //  7. validate (depends on everything)
 func Build(source *inspect.SourceSchema, pg *translate.Result, opts BuildOptions) *Plan {
 	p := &Plan{}
@@ -284,6 +285,8 @@ func Build(source *inspect.SourceSchema, pg *translate.Result, opts BuildOptions
 		views map[uuid.UUID]bool
 	}
 	var fnSteps []fnStep
+	// fnIDs maps a function's "schema.name" to its step (deferred CHECKs).
+	fnIDs := map[string]uuid.UUID{}
 	for _, r := range pg.Plan.Routines {
 		deps := []uuid.UUID{fkID}
 		for vkey, vID := range viewIDs {
@@ -299,6 +302,7 @@ func Build(source *inspect.SourceSchema, pg *translate.Result, opts BuildOptions
 			"target_schema": objSchema(r.Schema),
 		}, deps...)
 		if r.Kind == "function" {
+			fnIDs[r.Schema+"."+r.Name] = id
 			fs := fnStep{id: id, name: r.Name, views: map[uuid.UUID]bool{}}
 			for _, d := range deps {
 				fs.views[d] = true
@@ -358,6 +362,22 @@ func Build(source *inspect.SourceSchema, pg *translate.Result, opts BuildOptions
 				}
 			}
 		}
+	}
+	// Table CHECKs calling a user function (SQL Server): added by ALTER
+	// TABLE once the functions they call exist. One step each, so a
+	// function that fails to be created holds back its own CHECKs only.
+	for _, dc := range pg.Plan.DeferredChecks {
+		deps := []uuid.UUID{fkID}
+		for _, f := range dc.Functions {
+			if id, ok := fnIDs[f]; ok {
+				deps = append(deps, id)
+			}
+		}
+		target := "check:" + dc.Schema + "." + dc.Table
+		if dc.Name != "" {
+			target += "." + dc.Name
+		}
+		addStep("create_ddl", target, 230, map[string]any{"script": dc.DDL}, deps...)
 	}
 	// Events become a no-op here but land in warnings/explanations.
 
