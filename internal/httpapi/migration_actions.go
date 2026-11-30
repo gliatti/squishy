@@ -23,6 +23,7 @@ import (
 	"gitlab.com/dalibo/squishy/internal/inspect"
 	"gitlab.com/dalibo/squishy/internal/planner"
 	"gitlab.com/dalibo/squishy/internal/project"
+	"gitlab.com/dalibo/squishy/internal/sqlparse/ast"
 	"gitlab.com/dalibo/squishy/internal/translate"
 )
 
@@ -163,24 +164,25 @@ func (d *Deps) planMigration(w http.ResponseWriter, r *http.Request) {
 	}
 
 	parseStart := time.Now()
-	// T-SQL modules (views, procedures, functions, triggers) need no `;` and
-	// their body runs to the next GO batch separator, so a `;` between two
-	// snapshots would silently fold every following object into the first
-	// module's body. SQL Server snapshots are separated by GO instead.
-	snapSep := []byte(";\n\n")
+	var stmts []ast.Stmt
+	var parseErr error
+	var nameWarnings []translate.Warning
 	if dialects.IsSQLServer(dialects.Kind(inst.Kind)) {
-		snapSep = []byte("\nGO\n\n")
-	}
-	var allDDL []byte
-	for _, snaps := range [][]inspect.ObjectSnapshot{
-		schema.Tables, schema.Views, schema.Triggers, schema.Procedures, schema.Functions, schema.Events,
-	} {
-		for _, s := range snaps {
-			allDDL = append(allDDL, s.DDL...)
-			allDDL = append(allDDL, snapSep...)
+		// Each module parsed on its own, under its catalog name
+		// (sqlserver_parse.go).
+		stmts, nameWarnings, parseErr = parseSQLServerSnapshots(dia, schema)
+	} else {
+		var allDDL []byte
+		for _, snaps := range [][]inspect.ObjectSnapshot{
+			schema.Tables, schema.Views, schema.Triggers, schema.Procedures, schema.Functions, schema.Events,
+		} {
+			for _, s := range snaps {
+				allDDL = append(allDDL, s.DDL...)
+				allDDL = append(allDDL, ";\n\n"...)
+			}
 		}
+		stmts, parseErr = dia.Parse(string(allDDL))
 	}
-	stmts, parseErr := dia.Parse(string(allDDL))
 	timings.Parse = time.Since(parseStart)
 
 	translateStart := time.Now()
@@ -210,6 +212,7 @@ func (d *Deps) planMigration(w http.ResponseWriter, r *http.Request) {
 			Kind: "parse", Message: parseErr.Error(),
 		})
 	}
+	result.Warnings = append(result.Warnings, nameWarnings...)
 	timings.Translate = time.Since(translateStart)
 
 	// Build the step DAG. Prepend a create_target_db step iff the instance's

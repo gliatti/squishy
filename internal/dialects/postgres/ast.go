@@ -229,6 +229,20 @@ type AlterTableAddFK struct {
 func (*AlterTableAddFK) pgNode()   {}
 func (*AlterTableAddFK) stmtNode() {}
 
+// AlterTableAddCheck is `ALTER TABLE s.t ADD [CONSTRAINT n] CHECK (e)
+// [NOT VALID]`: a CHECK added after CREATE TABLE (one that calls a
+// function created later). Expr is the rendered expression.
+type AlterTableAddCheck struct {
+	Schema   string
+	Table    string
+	Name     string // "" lets PG name the constraint
+	Expr     string
+	NotValid bool
+}
+
+func (*AlterTableAddCheck) pgNode()   {}
+func (*AlterTableAddCheck) stmtNode() {}
+
 type AlterTableValidateFK struct {
 	Schema string
 	Table  string

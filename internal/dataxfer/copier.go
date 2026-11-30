@@ -120,17 +120,28 @@ func normalizeDstIdent(kind, s string) string {
 // The result is cut to PostgreSQL's 63 bytes on a rune boundary, as PG
 // truncates a longer identifier in DDL (SQL Server allows 128
 // characters): the copier's catalog lookups (listTargetTypes) and COPY
-// column list then name what PG stored.
+// column list then name what PG stored. A PostgreSQL system column name
+// (xmin, ctid, …), which a PG table column cannot have, gets a trailing
+// `_`, as the translator renames it.
 func FoldSQLServerIdent(s string) string {
 	out := strings.ToLower(s)
-	if len(out) <= pgMaxIdentBytes {
-		return out
+	if len(out) > pgMaxIdentBytes {
+		n := pgMaxIdentBytes
+		for n > 0 && !utf8.RuneStart(out[n]) {
+			n--
+		}
+		out = out[:n]
 	}
-	n := pgMaxIdentBytes
-	for n > 0 && !utf8.RuneStart(out[n]) {
-		n--
+	if pgSystemColumns[out] {
+		out += "_"
 	}
-	return out[:n]
+	return out
+}
+
+// pgSystemColumns are the PostgreSQL system column names (the
+// translator's list, translate.pgSystemColumns).
+var pgSystemColumns = map[string]bool{
+	"tableoid": true, "xmin": true, "cmin": true, "xmax": true, "cmax": true, "ctid": true,
 }
 
 // pgMaxIdentBytes is PostgreSQL's identifier length limit (NAMEDATALEN-1).
